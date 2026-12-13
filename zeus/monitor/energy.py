@@ -14,10 +14,13 @@ from functools import cached_property
 from zeus.monitor.power import PowerMonitor
 from zeus.utils.framework import sync_execution as sync_execution_fn
 from zeus.utils.multiprocessing import warn_if_global_in_subprocess
-from zeus.device import get_gpus, get_cpus, get_soc
+from zeus.device import get_gpus, get_cpus, get_soc, get_chassis
+from zeus.device.exception import ZeusBaseChassisError
 from zeus.device.gpu.common import ZeusGPUInitError, EmptyGPUs
 from zeus.device.cpu.common import ZeusCPUInitError, ZeusCPUNoPermissionError, EmptyCPUs
 from zeus.device.soc.common import ZeusSoCInitError, SoCMeasurement, EmptySoC
+from zeus.device.chassis.common import Chassis, EmptyChassis
+from zeus.device.chassis.redfish import redfish_is_available
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,8 @@ class Measurement:
         soc_energy: If your machine contains an SoC (e.g., Apple silicon), metrics for various
             subsystems of the SoC (e.g., the on-chip CPU, the on-chip GPU) will all be included
             within this field.
+        chassis_energy: Whole-chassis/node energy consumed (in Joules) during the measurement
+            window (e.g., via a Redfish BMC). `None` if chassis measurement is not available.
     """
 
     time: float
@@ -49,6 +54,7 @@ class Measurement:
     dram_energy: dict[int, float] | None = None
 
     soc_energy: SoCMeasurement | None = None
+    chassis_energy: float | None = None
 
     @cached_property
     def total_energy(self) -> float:
@@ -157,6 +163,7 @@ class ZeusMonitor:
         approx_instant_energy: bool = False,
         log_file: str | Path | None = None,
         sync_execution_with: Literal["torch", "jax", "cupy"] = "torch",
+        chassis: Chassis | None = None,
     ) -> None:
         """Instantiate the monitor.
 
@@ -179,6 +186,10 @@ class ZeusMonitor:
             sync_execution_with: Deep learning framework to use to synchronize CPU/GPU computations.
                 Defaults to `"torch"`, in which case `torch.cuda.synchronize` will be used.
                 See [`sync_execution`][zeus.utils.framework.sync_execution] for more details.
+            chassis: Optional [`Chassis`][zeus.device.chassis.common.Chassis] monitor
+                (e.g., [`RedfishChassis`][zeus.device.chassis.redfish.RedfishChassis]) for
+                whole-node energy measurement. If `None` and `ZEUS_REDFISH_ENDPOINT` is set,
+                Zeus will attempt to initialize a Redfish monitor automatically.
         """
         # Warn if instantiated as a global variable in a subprocess.
         warn_if_global_in_subprocess(self)
@@ -216,6 +227,21 @@ class ZeusMonitor:
             self.soc_is_present = True
         except ZeusSoCInitError:
             self.soc = EmptySoC()
+
+        # Get a chassis/node power monitor if explicitly passed or configured via env.
+        self.chassis_is_present = False
+        if chassis is not None:
+            self.chassis = chassis
+            self.chassis_is_present = True
+        elif redfish_is_available():
+            try:
+                self.chassis = get_chassis()
+                self.chassis_is_present = True
+            except ZeusBaseChassisError as err:
+                logger.warning("Failed to initialize chassis power monitor: %s", err)
+                self.chassis = EmptyChassis()
+        else:
+            self.chassis = EmptyChassis()
 
         # Resolve GPU indices. If the user did not specify `gpu_indices`, use all available GPUs.
         self.gpu_indices = gpu_indices if gpu_indices is not None else list(range(len(self.gpus)))
@@ -316,6 +342,9 @@ class ZeusMonitor:
         if self.soc_is_present:
             self.soc.begin_window(key, restart=restart)
 
+        if self.chassis_is_present:
+            self.chassis.begin_window(key, restart=restart)
+
         # Add measurement state to dictionary.
         self.measurement_states[key] = MeasurementState(
             time=timestamp,
@@ -363,6 +392,11 @@ class ZeusMonitor:
         if sync_execution and self.gpu_indices:
             sync_execution_fn(self.gpu_indices, sync_with=self.sync_with)
 
+        # If we're also tracking a chassis/node monitor, end its window.
+        chassis_energy_consumption: float | None = None
+        if self.chassis_is_present:
+            chassis_energy_consumption = self.chassis.end_window(key).chassis_energy_mj / 1000.0
+
         # If the measurement window is cancelled, return an empty Measurement object.
         if cancel:
             logger.debug("Measurement window '%s' cancelled.", key)
@@ -376,6 +410,7 @@ class ZeusMonitor:
                 gpu_energy={gpu: 0.0 for gpu in self.gpu_indices},
                 cpu_energy={cpu: 0.0 for cpu in self.cpu_indices},
                 soc_energy=soc_energy_consumption,
+                chassis_energy=0.0 if chassis_energy_consumption is not None else None,
             )
 
         end_time: float = time()
@@ -442,6 +477,7 @@ class ZeusMonitor:
             cpu_energy=cpu_energy_consumption or None,
             dram_energy=dram_energy_consumption or None,
             soc_energy=soc_energy_consumption,
+            chassis_energy=chassis_energy_consumption,
         )
 
     def reset_windows(self) -> None:
@@ -463,6 +499,18 @@ class ZeusMonitor:
                 except Exception as e:
                     logger.warning(
                         "Failed to cancel SoC window '%s' during reset: %s",
+                        window_key,
+                        e,
+                    )
+
+        # Cancel all active chassis windows (if chassis monitor is present)
+        if self.chassis_is_present:
+            for window_key in active_windows:
+                try:
+                    self.chassis.end_window(window_key)
+                except Exception as e:
+                    logger.warning(
+                        "Failed to cancel chassis window '%s' during reset: %s",
                         window_key,
                         e,
                     )
